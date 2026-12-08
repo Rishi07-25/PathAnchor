@@ -1,17 +1,25 @@
-"""PathAnchor proof-of-concept: identity handshake over untrusted signaling, encrypted candidates,
-mutual path validation, epoch-numbered authenticated path switching, replay windows, downgrade defences."""
+"""PathAnchor proof-of-concept (v2).
+
+Identity handshake over untrusted signaling (Noise XX + one confirmation message), candidates sent only
+after the sender has authenticated the peer, mutual path validation, epoch-numbered AEAD-authenticated
+path switching with key ratchet, explicit key confirmation, replay windows, downgrade defences.
+
+Changes from v1 (see CHANGELOG.md): candidates moved out of Noise message 2 into m4; switches are never
+abandoned or re-issued with different content; the responder keeps the previous receive key until the
+initiator proves it has moved to the new epoch; relay-wrapped frames are accepted only from the relay;
+malformed frames and payloads are counted and dropped instead of raising.
+"""
 import hashlib
 import json
 import os
 import struct
-import time
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.exceptions import InvalidTag
 
-from .noise_xx import XXHandshake, HandshakeError, pub_bytes
+from .noise_xx import XXHandshake, HandshakeError
 from .sim import wrap_send, unwrap_relayed
 
 SUITE = "Noise_XX_25519_ChaChaPoly_SHA256"
@@ -22,9 +30,15 @@ HDR = struct.Struct("!B8sIQ")          # type | cid | epoch | counter  = 21 byte
 CONSENT_INTERVAL = 1.0
 STANDBY_INTERVAL = 15.0
 MISSED_LIMIT = 3
-GRACE = 2.0
-SWITCH_RETX = 0.5
+GRACE = 2.0                 # receive-only lifetime of the previous epoch key after key confirmation
+SWITCH_RETX = 0.5           # retransmission interval for an unacknowledged SWITCH
+SWITCH_TIMEOUT = 10.0       # a switch that is neither acknowledged nor confirmed by then closes the session
+CONFIRM_TIMEOUT = 10.0      # controlled peer: max time to keep the old key while waiting for confirmation
+MAX_COUNTER = 2 ** 62       # close (or rekey) long before the 64-bit nonce space could wrap
 WINDOW = 1024
+
+# Optional nonce audit for tests: set to a set() to record every (key, nonce) pair sealed.
+NONCE_AUDIT = None
 
 
 def kdf(key: bytes, label: str, n: int = 32) -> bytes:
@@ -37,7 +51,7 @@ def canon(obj) -> bytes:
 
 def default_policy(**kw):
     p = {"versions": [1], "suites": [SUITE], "relay_mode": "allow", "relay_allowlist": ["relay1"],
-         "recovery_backoff_max": 30, "max_downgrades": 3}
+         "recovery_backoff_max": 30, "max_downgrades": 3, "on_interference": "alert"}
     p.update(kw)
     return p
 
@@ -55,6 +69,7 @@ def negotiate(pa, pb):
         "relay_allowlist": sorted(set(pa["relay_allowlist"]) & set(pb["relay_allowlist"])),
         "recovery_backoff_max": min(pa["recovery_backoff_max"], pb["recovery_backoff_max"]),
         "max_downgrades": min(pa["max_downgrades"], pb["max_downgrades"]),
+        "on_interference": "close" if "close" in (pa["on_interference"], pb["on_interference"]) else "alert",
     }
 
 
@@ -85,7 +100,7 @@ class Epoch:
         self.send_key, self.recv_key = (i2r, r2i) if initiator else (r2i, i2r)
         self.send_ctr = 0
         self.window = ReplayWindow()
-        self.expires = None        # receive-only grace deadline once superseded
+        self.expires = None        # receive-only deadline once superseded and confirmed
 
 
 class Path:
@@ -126,9 +141,13 @@ class Peer:
         self.paths, self.by_cid = {}, {}
         self.active = None
         self.epoch = self.pending = self.prev = None
-        self.pending_switch = None        # (plaintext, sent_at, first_sent, path)
+        self.pending_switch = None
         self.last_switch_hash = None
+        self.active_dead_since = None
+        self.awaiting_confirm_since = None   # controlled peer: ratcheted, waiting for initiator's first e+1 record
         self.downgrades = []
+        self.peer_cands = None
+        self.hs = None
 
     # ------------------------------------------------------------------ utils
     def _ev(self, what, **detail):
@@ -138,6 +157,10 @@ class Peer:
         self.counters[key] = self.counters.get(key, 0) + 1
 
     # -------------------------------------------------------- Phase 1: handshake
+    # m1 A->B: offer_A (clear, bound in prologue), e
+    # m2 B->A: e, ee, s, es, {policy_B}            -- no addresses: B has not authenticated A yet
+    # m3 A->B: s, se, {candidates_A, H(negotiated)} -- A has authenticated B (pinned key) before sending
+    # m4 B->A: AEAD_{k_m4}(candidates_B)            -- sent only after B has authenticated A
     def hs_m1(self):
         self.offer = {"versions": self.policy["versions"], "suites": self.policy["suites"], "policy": self.policy}
         self.hs = XXHandshake(True, self.s, b"PathAnchor/1" + canon(self.offer))
@@ -148,44 +171,55 @@ class Peer:
         self.hs = XXHandshake(False, self.s, b"PathAnchor/1" + canon(m1["offer"]))
         self.hs.read_m1(m1["noise"])
         self.negotiated = negotiate(self.peer_offer["policy"], self.policy)
-        payload = canon({"policy": self.policy, "cands": self.cands, "ts": int(time.time())})
-        return {"noise": self.hs.write_m2(payload)}
+        return {"noise": self.hs.write_m2(canon({"policy": self.policy}))}
 
     def hs_m3(self, m2):
         payload = json.loads(self.hs.read_m2(m2["noise"]))
         if self.hs.rs != self.pinned:
             raise HandshakeError("responder static key does not match pinned identity (MITM?)")
         self.negotiated = negotiate(self.policy, payload["policy"])
-        self.peer_cands = payload["cands"]
-        out = canon({"cands": self.cands, "neg": hashlib.sha256(canon(self.negotiated)).hexdigest(),
-                     "ts": int(time.time())})
-        m3 = {"noise": self.hs.write_m3(out)}
-        self._established()
-        return m3
+        out = canon({"cands": self.cands, "neg": hashlib.sha256(canon(self.negotiated)).hexdigest()})
+        return {"noise": self.hs.write_m3(out)}
 
-    def hs_finish(self, m3):
+    def hs_m4(self, m3):
         payload = json.loads(self.hs.read_m3(m3["noise"]))
         if self.hs.rs != self.pinned:
             raise HandshakeError("initiator static key does not match pinned identity (MITM?)")
         if payload["neg"] != hashlib.sha256(canon(self.negotiated)).hexdigest():
             raise HandshakeError("negotiated policy mismatch (downgrade attempt)")
         self.peer_cands = payload["cands"]
+        ct = ChaCha20Poly1305(self._m4_key()).encrypt(b"\x00" * 12, canon({"cands": self.cands}),
+                                                       b"PA1 m4" + self.hs.handshake_hash)
+        m4 = {"ct": ct}
+        self._established()
+        return m4
+
+    def hs_finish(self, m4):
+        try:
+            pt = ChaCha20Poly1305(self._m4_key()).decrypt(b"\x00" * 12, m4["ct"],
+                                                         b"PA1 m4" + self.hs.handshake_hash)
+        except InvalidTag as exc:
+            raise HandshakeError("m4 authentication failed") from exc
+        self.peer_cands = json.loads(pt)["cands"]
         self._established()
 
+    def _m4_key(self):
+        return kdf(self.hs.chaining_key, "m4")
+
     def _established(self):
-        self.master0 = kdf(self.hs.chaining_key, "master")
-        self.epoch = Epoch(0, self.master0, self.initiator)
-        self._build_paths()
-        self.master0 = None                # connection IDs derived; erase M0 (forward secrecy)
+        master0 = kdf(self.hs.chaining_key, "master")
+        self.epoch = Epoch(0, master0, self.initiator)
+        self._build_paths(master0)
+        self.hs = None                     # drop handshake state (chaining key) from protocol state
         self.state = "CONNECTING"
         self._ev("handshake_ok", negotiated=self.negotiated, paths=len(self.paths))
 
     def _usable_cand(self, c):
-        if c["type"] != "relay":
+        if c.get("type") != "relay":
             return True
         return (self.negotiated["relay_mode"] == "allow" and c.get("relay_id") in self.negotiated["relay_allowlist"])
 
-    def _build_paths(self):
+    def _build_paths(self, master0):
         mine = [c for c in self.cands if self._usable_cand(c)]
         theirs = [c for c in self.peer_cands if self._usable_cand(c)]
         for lc in mine:
@@ -196,9 +230,9 @@ class Peer:
                 pid = hashlib.sha256(canon(ic) + canon(rcand)).hexdigest()[:16]
                 kind = "relay" if "relay" in (lc["type"], rc["type"]) else "direct"
                 p = Path(pid, lc, rc, kind, min(lc["prio"], rc["prio"]))
-                me, them = (b"I", b"R") if self.initiator else (b"R", b"I")
-                p.my_cid = kdf(self.master0, "cid" + pid + me.decode(), 8)
-                p.peer_cid = kdf(self.master0, "cid" + pid + them.decode(), 8)
+                me, them = ("I", "R") if self.initiator else ("R", "I")
+                p.my_cid = kdf(master0, "cid" + pid + me, 8)
+                p.peer_cid = kdf(master0, "cid" + pid + them, 8)
                 self.paths[pid] = p
                 self.by_cid[p.my_cid] = p
 
@@ -211,9 +245,16 @@ class Peer:
 
     def _seal(self, path, rtype, obj, epoch=None):
         ep = epoch or self.epoch
+        if ep.send_ctr >= MAX_COUNTER:
+            self._close("counter exhausted")
+            return None
         pt = obj if isinstance(obj, bytes) else canon(obj)
         hdr = HDR.pack(rtype, path.peer_cid, ep.number, ep.send_ctr)
         nonce = b"\x00" * 4 + ep.send_ctr.to_bytes(8, "big")
+        if NONCE_AUDIT is not None:
+            key = (ep.send_key, nonce)
+            assert key not in NONCE_AUDIT, "AEAD nonce reuse"
+            NONCE_AUDIT.add(key)
         ep.send_ctr += 1
         return hdr + ChaCha20Poly1305(ep.send_key).encrypt(nonce, pt, hdr)
 
@@ -221,7 +262,8 @@ class Peer:
         if self.state == "CLOSED":
             return None
         rec = self._seal(path, rtype, obj, epoch)
-        self._raw_send(path, rec)
+        if rec is not None:
+            self._raw_send(path, rec)
         return rec
 
     def _recv_epoch(self, n):
@@ -236,9 +278,12 @@ class Peer:
         if self.state in ("INIT", "CLOSED"):
             return
         if data.startswith(b"RLYD"):
-            src, local_addr, data = unwrap_relayed(data)
-        else:
-            local_addr = dst
+            if self.relay is None or src != self.relay.server:
+                self._count("malformed"); return          # relay framing accepted only from our relay
+            try:
+                src, _relayed, data = unwrap_relayed(data)
+            except (IndexError, UnicodeDecodeError):
+                self._count("malformed"); return
         if len(data) < HDR.size + 16:
             self._count("malformed"); return
         rtype, cid, en, ctr = HDR.unpack(data[:HDR.size])
@@ -256,24 +301,38 @@ class Peer:
         except InvalidTag:
             self._count("auth_fail"); self._ev("drop_auth_fail", path=path.kind); return
         ep.window.update(ctr)
+        # Key confirmation: the controlled peer erases the old key only once the initiator uses the new one.
+        if ep is self.epoch and self.awaiting_confirm_since is not None and not self.controlling:
+            self.awaiting_confirm_since = None
+            if self.prev is not None:
+                self.prev.expires = self.net.now + GRACE
+            self._ev("key_confirmed", epoch=ep.number)
+        # Implicit acknowledgement: any authenticated record under the pending epoch commits the switch.
+        if ep is self.pending and self.pending_switch is not None and rtype != SWITCH_ACK:
+            self._commit_switch(implicit=True)
         addr_ok = (src == path.remote["addr"])
         if not addr_ok:
-            # Authentic but from an unexpected address (NAT rebinding or attacker race/replay from elsewhere).
+            # Authentic but from an unexpected address (NAT rebinding or a raced copy from elsewhere).
             # Accept application data, but never move or answer to that address without validation.
             self._count("addr_mismatch"); self._ev("addr_mismatch", src=src, expected=path.remote["addr"])
         else:
             path.last_rx = self.net.now
-        self._dispatch(path, rtype, pt, ep, addr_ok)
+        try:
+            self._dispatch(path, rtype, pt, ep, addr_ok)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self._count("malformed_payload")
 
     def _dispatch(self, path, rtype, pt, ep, addr_ok):
         if rtype == DATA:
             self.inbox.append(pt); return
         msg = json.loads(pt)
+        if not isinstance(msg, dict):
+            raise ValueError("payload is not an object")
         if rtype == PROBE:
             if not addr_ok:
                 return                                         # anti-amplification / anti-redirect
             path.peer_probed = True
-            self.send_record(path, PROBE_ACK, {"pid": path.pid, "c": msg["c"]})
+            self.send_record(path, PROBE_ACK, {"pid": path.pid, "c": str(msg["c"])})
             if not path.validated and (path.challenge is None or self.net.now >= path.next_probe):
                 self._probe(path)                              # triggered check
         elif rtype == PROBE_ACK:
@@ -283,7 +342,7 @@ class Peer:
                 self._ev("path_validated", kind=path.kind)
         elif rtype == CONSENT:
             if addr_ok:
-                self.send_record(path, CONSENT_ACK, {"n": msg["n"]})
+                self.send_record(path, CONSENT_ACK, {"n": str(msg["n"])})
         elif rtype == CONSENT_ACK:
             if addr_ok and msg["n"] == path.consent_nonce:
                 path.consent_nonce, path.missed = None, 0
@@ -293,6 +352,8 @@ class Peer:
             self._on_switch_ack(path, msg)
         elif rtype == CLOSE:
             self._close("peer_closed")
+        else:
+            self._count("unknown_type")
 
     # ------------------------------------------------------ path validation
     def _probe(self, path):
@@ -311,21 +372,25 @@ class Peer:
         return max(cands, key=lambda p: p.prio) if cands else None
 
     def initiate_switch(self, to, reason, evidence=None):
-        assert self.controlling
+        assert self.controlling and self.pending_switch is None
         new_n = self.epoch.number + 1
         msg = {"new_epoch": new_n, "from": self.active.pid if self.active else None, "to": to.pid,
                "reason": reason, "evidence": evidence or {}}
         pt = canon(msg)
+        # The pending epoch is created exactly once per epoch number and never re-created, so no
+        # (key, nonce) pair can repeat even if this switch is retransmitted many times.
         self.pending = Epoch(new_n, kdf(self.epoch.master, "ratchet"), self.initiator)
-        self.pending_switch = {"pt": pt, "to": to, "sent": self.net.now, "first": self.net.now, "msg": msg}
+        self.pending_switch = {"pt": pt, "to": to, "from": self.active, "sent": self.net.now,
+                               "first": self.net.now, "msg": msg}
         self.send_record(to, SWITCH, pt)
         if self.active is not None and self.active is not to:
             self.send_record(self.active, SWITCH, pt)          # also on old path in case it is half-alive
         self._ev("switch_sent", reason=reason, to=to.kind, epoch=new_n)
 
-    def _ratchet(self, new_epoch):
+    def _ratchet(self, new_epoch, expires):
         old = self.epoch
-        old.expires = self.net.now + GRACE
+        old.master = None                                       # only the newest master is kept
+        old.expires = expires
         self.prev, self.epoch, self.pending = old, new_epoch, None
 
     def _on_switch(self, path, msg, pt, ep):
@@ -339,6 +404,8 @@ class Peer:
             return
         if msg["new_epoch"] != self.epoch.number + 1 or ep is not self.epoch:
             self._count("switch_rejected"); self._ev("switch_rejected", why="epoch", got=msg["new_epoch"]); return
+        if self.awaiting_confirm_since is not None:
+            self._count("switch_rejected"); self._ev("switch_rejected", why="previous switch unconfirmed"); return
         to = self.paths.get(msg["to"])
         if to is None or not to.validated:
             self._count("switch_rejected"); self._ev("switch_rejected", why="target not validated"); return
@@ -353,7 +420,9 @@ class Peer:
             if frm is not None and self.net.now - frm.last_rx < 1.5:
                 self.alerts.append(("asymmetric_interference", self.net.now))
                 self._ev("alert", kind="asymmetric_interference")
-        self._ratchet(Epoch(msg["new_epoch"], kdf(self.epoch.master, "ratchet"), self.initiator))
+        # Keep the old receive key (no expiry) until the initiator confirms the new epoch.
+        self._ratchet(Epoch(msg["new_epoch"], kdf(self.epoch.master, "ratchet"), self.initiator), expires=None)
+        self.awaiting_confirm_since = self.net.now
         self.last_switch_hash = h
         self.active = to
         self.state = "RELAYED" if to.kind == "relay" else "DIRECT"
@@ -364,17 +433,26 @@ class Peer:
         ps = self.pending_switch
         if not ps or msg["epoch"] != self.pending.number or msg["h"] != hashlib.sha256(ps["pt"]).hexdigest():
             self._count("bad_switch_ack"); return
-        frm = self.active
-        self._ratchet(self.pending)
+        self._commit_switch(implicit=False)
+
+    def _commit_switch(self, implicit):
+        ps = self.pending_switch
+        frm = ps["from"]
+        self._ratchet(self.pending, expires=self.net.now + GRACE)
         self.active, self.pending_switch = ps["to"], None
         self.state = "RELAYED" if self.active.kind == "relay" else "DIRECT"
-        self._ev("switch_committed", to=self.active.kind, epoch=self.epoch.number,
+        self._ev("switch_committed", to=self.active.kind, epoch=self.epoch.number, implicit=implicit,
                  latency_ms=round((self.net.now - ps["first"]) * 1000, 1))
+        # Confirm the new epoch to the controlled peer right away.
+        self.send_record(self.active, CONSENT, {"n": os.urandom(8).hex()})
         if frm is not None and frm.kind == "direct" and self.active.kind == "relay":
             self.downgrades = [t for t in self.downgrades if self.net.now - t < 600] + [self.net.now]
             if len(self.downgrades) > self.negotiated["max_downgrades"]:
                 self.alerts.append(("interference_suspected", self.net.now))
                 self._ev("alert", kind="interference_suspected", downgrades=len(self.downgrades))
+                if self.negotiated["on_interference"] == "close":
+                    self.send_record(self.active, CLOSE, {"why": "interference"})
+                    self._close("interference policy")
 
     # ------------------------------------------------------------- app + tick
     def send_app(self, data: bytes):
@@ -387,13 +465,16 @@ class Peer:
         if self.state != "CLOSED":
             self.state = "CLOSED"
             self._ev("closed", why=why)
-            self.epoch = self.prev = self.pending = None       # erase keys
+            self.epoch = self.prev = self.pending = None       # drop all keys from protocol state
 
     def tick(self, now):
         if self.state in ("INIT", "CLOSED"):
             return
         if self.prev is not None and self.prev.expires is not None and now > self.prev.expires:
-            self.prev = None                                   # erase superseded keys
+            self.prev = None                                   # drop superseded keys
+        if self.awaiting_confirm_since is not None and now - self.awaiting_confirm_since > CONFIRM_TIMEOUT:
+            self._close("new epoch never confirmed (fail closed)")
+            return
         # liveness / consent
         for p in self.paths.values():
             interval = CONSENT_INTERVAL if p is self.active else STANDBY_INTERVAL
@@ -411,17 +492,26 @@ class Peer:
             if self.state == "CLOSED":
                 return
         if not self.controlling:
-            return
-        # retransmit an unacknowledged switch
-        ps = self.pending_switch
-        if ps and now - ps["sent"] >= SWITCH_RETX:
-            if now - ps["first"] > GRACE - 0.5:
-                self.pending_switch, self.pending = None, None
-                self._ev("switch_abandoned")
+            # The controlled peer cannot switch on its own; if its active path stays dead and no switch
+            # arrives, it closes instead of waiting forever.
+            if self.active is not None and self.active.missed >= MISSED_LIMIT:
+                if self.active_dead_since is None:
+                    self.active_dead_since = now
+                elif now - self.active_dead_since > SWITCH_TIMEOUT + 5:
+                    self._close("active path dead and no switch received (fail closed)")
             else:
+                self.active_dead_since = None
+            return
+        # An unacknowledged switch is retransmitted unchanged; it is never abandoned or re-issued.
+        ps = self.pending_switch
+        if ps:
+            if now - ps["first"] > SWITCH_TIMEOUT:
+                self._close("switch never acknowledged (fail closed)")
+            elif now - ps["sent"] >= SWITCH_RETX:
                 ps["sent"] = now
                 self.send_record(ps["to"], SWITCH, ps["pt"])
-        if self.pending_switch:
+                if ps["from"] is not None and ps["from"] is not ps["to"]:
+                    self.send_record(ps["from"], SWITCH, ps["pt"])
             return
         # initial activation / failover
         if self.active is None or self.active.missed >= MISSED_LIMIT:
@@ -451,8 +541,9 @@ class Peer:
 
 
 def run_handshake(a, b, signal=lambda stage, msg: msg):
-    """Carry the three Noise messages through an (untrusted) signaling function."""
+    """Carry the four handshake messages through an (untrusted) signaling function."""
     m1 = signal("m1", a.hs_m1())
     m2 = signal("m2", b.hs_m2(m1))
     m3 = signal("m3", a.hs_m3(m2))
-    b.hs_finish(m3)
+    m4 = signal("m4", b.hs_m4(m3))
+    a.hs_finish(m4)

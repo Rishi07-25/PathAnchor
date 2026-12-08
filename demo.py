@@ -44,16 +44,38 @@ def scenario_run():
     return s, t_block, t_unblock, lost
 
 
+def env():
+    import platform, cryptography
+    try:
+        import noise
+        nv = getattr(noise, "__version__", "0.3.1")
+    except ImportError:
+        nv = "n/a"
+    cpu = platform.processor() or "unknown"
+    try:
+        for line in open("/proc/cpuinfo"):
+            if line.startswith("model name"):
+                cpu = line.split(":", 1)[1].strip(); break
+    except OSError:
+        pass
+    print("== Environment ==")
+    print(f"  Python {platform.python_version()} on {platform.system()} {platform.release()} ({platform.machine()})")
+    print(f"  CPU: {cpu}; cores visible: {os.cpu_count()}")
+    print(f"  cryptography {cryptography.__version__}, noiseprotocol {nv}")
+
+
 def main():
+    env()
     s, t_block, t_unblock, lost = scenario_run()
     print("== Event trace (initiator A) ==")
     for t, ev, d in s.a.log:
-        if ev in ("handshake_ok", "path_validated", "switch_sent", "switch_committed", "path_failed", "alert"):
+        if ev in ("handshake_ok", "path_validated", "switch_sent", "switch_committed", "path_failed", "alert",
+                  "key_confirmed"):
             d2 = {k: v for k, v in d.items() if k != "negotiated"}
             print(f"  t={t:7.3f}s  {ev:17s} {d2}")
     print("== Event trace (responder B) ==")
     for t, ev, d in s.b.log:
-        if ev in ("switch_accepted", "path_failed", "alert"):
+        if ev in ("switch_accepted", "path_failed", "alert", "key_confirmed"):
             print(f"  t={t:7.3f}s  {ev:17s} {d}")
     commits = [e for e in s.a.log if e[1] == "switch_committed"]
     failover = [e for e in commits if e[2]["to"] == "relay"][0]
@@ -83,7 +105,7 @@ def main():
         hdr = HDR.pack(1, b"\x00" * 8, 1, c)
         aead.encrypt(b"\x00" * 4 + c.to_bytes(8, "big"), pt, hdr)
     dt = time.perf_counter() - t0
-    print(f"  Noise XX handshake (both sides, CPU): {hs_ms:.2f} ms")
+    print(f"  Noise XX handshake core, both sides, mean of {N} runs (CPU): {hs_ms:.2f} ms")
     print(f"  record seal 1200 B: {dt/M*1e6:.1f} us/record, {M*1200*8/dt/1e6:.0f} Mbit/s single core (Python)")
     print(f"  per-record overhead: {HDR.size} B header + 16 B tag = {HDR.size+16} B")
 

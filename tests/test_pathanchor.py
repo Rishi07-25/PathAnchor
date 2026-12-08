@@ -247,3 +247,108 @@ def test_T10b_relay_blackholes_everything_is_dos_only():
     assert s.a.state == "CLOSED"                       # fail closed, nothing sent elsewhere
     assert SECRET not in s.b.inbox
     assert all(SECRET not in e[4] for e in s.relay.log)
+
+
+# ------------------------------------------------------------ v2 regression tests
+import os
+import random
+
+import pathanchor.protocol as proto
+from pathanchor.noise_xx import XXHandshake as _XX
+from pathanchor.protocol import SWITCH_ACK, CONSENT
+
+
+def test_T17_m2_reveals_no_addresses_to_unauthenticated_initiator():
+    """Noise XX m2 is readable by whoever sent m1. An attacker initiating to B must learn no candidates."""
+    s = Scenario(handshake=False)
+    evil_key = X25519PrivateKey.generate()
+    offer = {"versions": [1], "suites": [proto.SUITE], "policy": default_policy()}
+    hs = _XX(True, evil_key, b"PathAnchor/1" + canon(offer))
+    m2 = s.b.hs_m2({"offer": offer, "noise": hs.write_m1()})
+    payload = hs.read_m2(m2["noise"])                         # attacker can decrypt m2
+    assert B_HOST.encode() not in payload and b"cands" not in payload
+    m3 = {"noise": hs.write_m3(canon({"cands": [], "neg": "x"}))}
+    with pytest.raises(HandshakeError, match="pinned"):
+        s.b.hs_m4(m3)                                          # B refuses before sending its candidates
+
+
+def test_T18_persistent_switch_ack_loss_commits_implicitly_without_desync():
+    s = Scenario(); connect(s)
+    s.net.filters.append(lambda src, dst, d: None if (not d.startswith(b"RLYD") and len(d) > 21
+                                                       and d[0] == SWITCH_ACK) else d)
+    s.blocked = True; s.run(8.0)
+    assert s.a.state == "RELAYED" and s.b.state == "RELAYED"
+    assert s.a.epoch.number == s.b.epoch.number == 2
+    assert any(e[2].get("implicit") for e in s.events(s.a, "switch_committed"))
+    assert s.events(s.b, "key_confirmed")
+    s.a.send_app(b"after"); s.run(0.5)
+    assert s.b.inbox[-1] == b"after"
+
+
+def test_T19_lost_switch_is_never_reissued_and_fails_closed():
+    s = Scenario(); connect(s)
+    s.net.filters.append(lambda src, dst, d: None if (not d.startswith(b"SEND") and not d.startswith(b"RLYD")
+                                                       and len(d) > 21 and d[0] == SWITCH) else d)
+    s.blocked = True; s.run(20.0)
+    sent_e2 = [e for e in s.events(s.a, "switch_sent") if e[2]["epoch"] == 2]
+    assert len(sent_e2) == 1                                   # one switch, retransmitted unchanged
+    assert s.a.state == "CLOSED" and s.b.state == "CLOSED"     # both fail closed; no split epochs in use
+    assert any("switch never acknowledged" in e[2]["why"] for e in s.events(s.a, "closed"))
+
+
+def test_T20_malformed_frames_are_dropped_without_crashing():
+    s = Scenario(); connect(s)
+    rng = random.Random(7)
+    for _ in range(300):
+        n = rng.randrange(0, 80)
+        junk = bytes(rng.randrange(256) for _ in range(n))
+        s.net.inject("6.6.6.6:1", A_HOST, junk)
+        s.net.inject("6.6.6.6:1", A_HOST, b"RLYD" + junk)               # relay framing from a non-relay
+        s.net.inject("relay1:3478", A_HOST, b"RLYD" + junk[:3])         # truncated framing, spoofed relay src
+    # an authenticated but malformed payload (buggy or hostile peer)
+    s.a.send_record(s.a.active, SWITCH, b"not json")
+    s.a.send_record(s.a.active, 99, {"x": 1})
+    s.run(1.0)
+    assert s.a.state == "DIRECT" and s.b.state == "DIRECT"
+    assert s.a.counters.get("malformed", 0) > 0
+    assert s.b.counters.get("malformed_payload", 0) >= 1 and s.b.counters.get("unknown_type", 0) >= 1
+
+
+def test_T21_asymmetric_failure_fails_over_and_is_flagged():
+    s = Scenario(); connect(s)
+    s.net.filters.append(lambda src, dst, d: None if (src == B_HOST and dst == A_HOST) else d)
+    s.run(6.0)
+    assert s.a.state == "RELAYED" and s.b.state == "RELAYED"
+    assert any(a[0] == "asymmetric_interference" for a in s.b.alerts)
+
+
+def test_T22_no_aead_nonce_reuse_across_switches_losses_and_flapping():
+    proto.NONCE_AUDIT = set()
+    try:
+        s = Scenario(); connect(s)
+        drop = {"n": 0}
+
+        def lossy(src, dst, d):
+            if not d.startswith(b"RLYD") and len(d) > 21 and d[0] == SWITCH_ACK and drop["n"] < 3:
+                drop["n"] += 1; return None
+            return d
+        s.net.filters.append(lossy)
+        for _ in range(4):
+            s.blocked = True; s.run(6.0)
+            for i in range(5):
+                s.a.send_app(b"m%d" % i); s.b.send_app(b"r%d" % i)
+            s.blocked = False; s.run(35.0)
+        assert len(proto.NONCE_AUDIT) > 100                     # audit really ran
+    finally:
+        proto.NONCE_AUDIT = None
+
+
+def test_T23_interference_close_policy_fails_closed():
+    s = Scenario(policy_b=default_policy(on_interference="close")); connect(s)
+    for _ in range(5):
+        s.blocked = True; s.run(6.0)
+        s.blocked = False; s.run(35.0)
+        if s.a.state == "CLOSED":
+            break
+    assert s.a.state == "CLOSED"
+    assert any(e[2]["why"] == "interference policy" for e in s.events(s.a, "closed"))
